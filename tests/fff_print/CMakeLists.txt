@@ -28,6 +28,7 @@ add_executable(${_TEST_NAME}_tests
 	test_cancel_object.cpp
     test_layers.cpp
 	test_model.cpp
+	test_manual_swap_towers.cpp
 	test_multi.cpp
 	test_perimeters.cpp
 	test_print.cpp

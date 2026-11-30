@@ -80,6 +80,9 @@
 #include "libslic3r/ModelProcessing.hpp"
 #include "libslic3r/FileReader.hpp"
 #include "libslic3r/MultipleBeds.hpp"
+#include "libslic3r/ManualSwapTowers.hpp"
+#include "libslic3r/Slicing.hpp"
+#include "libslic3r/GCode/GCodeProcessor.hpp"
 
 // For stl export
 #include "libslic3r/CSGMesh/ModelToCSGMesh.hpp"
@@ -113,6 +116,7 @@
 #include "Jobs/NotificationProgressIndicator.hpp"
 #include "Jobs/PlaterWorker.hpp"
 #include "Jobs/BoostThreadWorker.hpp"
+#include "Jobs/Worker.hpp"
 #include "BackgroundSlicingProcess.hpp"
 #include "PrintHostDialogs.hpp"
 #include "../Utils/ASCIIFolding.hpp"
@@ -4811,6 +4815,214 @@ void Plater::reload_print()
 void Plater::object_list_changed()
 {
     p->object_list_changed();
+}
+
+namespace {
+bool swap_object_on_bed(const ModelObject &object, int bed)
+{
+    const auto &placements = s_multiple_beds.get_inst_map();
+    return std::any_of(object.instances.begin(), object.instances.end(), [&](const ModelInstance *instance) {
+        const auto it = placements.find(instance->id());
+        return it != placements.end() && it->second == bed;
+    });
+}
+
+void remove_swap_towers(Model &model, int bed)
+{
+    const auto &placements = s_multiple_beds.get_inst_map();
+    for (size_t i = model.objects.size(); i-- > 0;) {
+        ModelObject &object = *model.objects[i];
+        if (swap_tower_role(object) == SwapTowerRole::None || !swap_object_on_bed(object, bed))
+            continue;
+        for (size_t j = object.instances.size(); j-- > 0;) {
+            const auto it = placements.find(object.instances[j]->id());
+            if (it != placements.end() && it->second == bed)
+                object.delete_instance(j);
+        }
+        if (object.instances.empty())
+            model.delete_object(i);
+    }
+}
+
+struct TowerJob {
+    Model plate;
+    DynamicPrintConfig config;
+    BuildVolume bed;
+    std::string message;
+};
+} // namespace
+
+bool Plater::can_manage_manual_swap_towers(ManualSwapTowerAction action) const
+{
+    if (printer_technology() != ptFFF || !get_ui_job_worker().is_idle())
+        return false;
+    const int bed = s_multiple_beds.get_active_bed();
+    bool has_tower = false, has_model = false;
+    for (const ModelObject *object : p->model.objects) {
+        if (!swap_object_on_bed(*object, bed))
+            continue;
+        if (swap_tower_role(*object) != SwapTowerRole::None)
+            has_tower = true;
+        else if (object->printable)
+            has_model = true;
+    }
+    if (action == ManualSwapTowerAction::Clear)
+        return has_tower;
+    return has_model && (action == ManualSwapTowerAction::Update ? has_tower : !has_tower);
+}
+
+void Plater::manage_manual_swap_towers(ManualSwapTowerAction action)
+{
+    if (!can_manage_manual_swap_towers(action))
+        return;
+    const int bed = s_multiple_beds.get_active_bed();
+    auto refresh = [this]() {
+        s_multiple_beds.update_shown_beds(p->model, build_volume(), false);
+        wxGetApp().obj_list()->update_after_undo_redo();
+        object_list_changed();
+    };
+    if (action == ManualSwapTowerAction::Clear) {
+        TakeSnapshot snapshot(this, _L("Clear Purge Towers"));
+        canvas3D()->get_selection().clear();
+        remove_swap_towers(p->model, bed);
+        refresh();
+        return;
+    }
+
+    auto state = std::make_shared<TowerJob>();
+    state->config = wxGetApp().preset_bundle->full_config();
+    state->bed = build_volume();
+    const auto *nozzles = state->config.opt<ConfigOptionFloats>("nozzle_diameter");
+    PrintConfig print_config;
+    print_config.apply(state->config, true);
+    if (!nozzles || nozzles->values.size() < 2 || print_config.gcode_flavor != gcfKlipper ||
+        !print_config.single_extruder_multi_material || print_config.complete_objects || print_config.wipe_tower ||
+        print_config.toolchange_gcode.value.find("FILAMENT_SWAP") == std::string::npos) {
+        MessageDialog(this, _L("Use a Klipper single-extruder multi-material preset with FILAMENT_SWAP, layer-by-layer printing, and the built-in wipe tower off."),
+            _L("Manual Filament Swap"), wxOK | wxICON_INFORMATION).ShowModal();
+        return;
+    }
+
+    p->update_print_volume_state();
+    MultipleBedsUtils::with_single_bed_model_fff(p->model, bed, [&]() { state->plate = p->model; });
+    const ObjectID project_id = p->model.id();
+    const size_t snapshot_time = p->undo_redo_stack().active_snapshot_time();
+    queue_job(get_ui_job_worker(),
+        [state](Job::Ctl &ctl) {
+            ScopeGuard dismiss_progress([&]() { ctl.update_status(100, ""); });
+            ctl.update_status(0, _u8L("Analyzing filament swaps"));
+            Model baseline = state->plate;
+            for (size_t i = baseline.objects.size(); i-- > 0;) {
+                if (swap_tower_role(*baseline.objects[i]) != SwapTowerRole::None)
+                    baseline.delete_object(i);
+            }
+
+            Print print;
+            print.set_status_callback([&](const PrintBase::SlicingStatus &status) {
+                if (ctl.was_canceled()) print.cancel();
+                if (status.percent >= 0)
+                    ctl.update_status(std::min(status.percent, 90), _u8L("Analyzing filament swaps"));
+            });
+            print.apply(baseline, state->config);
+            if (auto error = print.validate(); !error.empty()) {
+                state->message = std::move(error);
+                return;
+            }
+            print.process();
+            if (ctl.was_canceled())
+                return;
+            const fs::path output = fs::temp_directory_path() / fs::unique_path("psx-swap-%%%%%%%%.gcode");
+            ScopeGuard cleanup([&]() {
+                boost::system::error_code ec;
+                fs::remove(output, ec);
+                fs::remove(output.string() + ".tmp", ec);
+            });
+            GCodeProcessorResult result;
+            ManualSwapTrace trace;
+            print.export_gcode(output.string(), &result, nullptr, &trace);
+            if (ctl.was_canceled())
+                return;
+
+            double min_height = 0., max_height = std::numeric_limits<double>::infinity();
+            for (unsigned tool : print.tool_ordering().all_extruders()) {
+                min_height = std::max(min_height, Slicing::min_layer_height_from_nozzle(state->config, int(tool + 1)));
+                max_height = std::min(max_height, Slicing::max_layer_height_from_nozzle(state->config, int(tool + 1)));
+            }
+            const double brim_clearance = print.has_brim() ?
+                std::max(0., state->config.opt_float("brim_width")) : 0.;
+            ctl.update_status(95, _u8L("Building purge tower sections"));
+            state->message = create_manual_swap_towers(state->plate, state->bed, trace, min_height, max_height, brim_clearance);
+            if (!state->message.empty() || ctl.was_canceled())
+                return;
+
+            // Confirm both objects will slice on the requested grid before changing the live plate.
+            std::vector<double> print_heights;
+            for (const auto &layer : trace.layers)
+                if (layer.last_tool && layer.z <= trace.swaps.back().z)
+                    print_heights.push_back(layer.z);
+            Print candidate;
+            candidate.set_status_silent();
+            candidate.apply(state->plate, state->config);
+            size_t checked = 0;
+            for (const PrintObject *object : candidate.objects()) {
+                const ModelObject *model_object = object->model_object();
+                if (swap_tower_role(*model_object) == SwapTowerRole::None)
+                    continue;
+                ++checked;
+                const auto &params = object->slicing_parameters();
+                const auto heights = generate_object_layers(params, model_object->layer_height_profile.get());
+                bool matches = !params.has_raft() && heights.size() == 2 * print_heights.size();
+                for (size_t i = 0; matches && i < print_heights.size(); ++i)
+                    matches = std::abs(heights[2 * i + 1] + params.object_print_z_min - print_heights[i]) < 0.0001;
+                if (!matches) {
+                    state->message = _u8L("The purge towers cannot match this plate's layer heights.");
+                    return;
+                }
+            }
+            if (checked != 2)
+                state->message = _u8L("The purge towers could not be placed on the active plate.");
+        },
+        [this, state, bed, project_id, snapshot_time, action, refresh](bool canceled, std::exception_ptr &error) {
+            if (canceled) {
+                error = nullptr;
+                return;
+            }
+            if (error) {
+                try { std::rethrow_exception(error); }
+                catch (const std::exception &e) { state->message = e.what(); }
+                catch (...) { state->message = _u8L("Could not analyze filament swaps."); }
+                error = nullptr;
+            }
+            if (p->model.id() != project_id || s_multiple_beds.get_active_bed() != bed ||
+                p->undo_redo_stack().active_snapshot_time() != snapshot_time ||
+                !state->config.diff(wxGetApp().preset_bundle->full_config()).empty())
+                return;
+            if (!state->message.empty()) {
+                MessageDialog(this, from_u8(state->message), _L("Manual Filament Swap"), wxOK | wxICON_INFORMATION).ShowModal();
+                return;
+            }
+
+            TakeSnapshot snapshot(this, action == ManualSwapTowerAction::Update ? _L("Update Purge Towers") : _L("Generate Purge Towers"));
+            canvas3D()->get_selection().clear();
+            remove_swap_towers(p->model, bed);
+            auto &objects = p->model.objects;
+            size_t first = objects.size(), after_last = objects.size();
+            for (size_t i = 0; i < objects.size(); ++i) {
+                if (swap_object_on_bed(*objects[i], bed)) {
+                    first = std::min(first, i);
+                    after_last = i + 1;
+                }
+            }
+            const Vec3d translation = s_multiple_beds.get_bed_translation(bed);
+            for (const ModelObject *tower : {state->plate.objects.back(), state->plate.objects.front()}) {
+                ModelObject *added = p->model.add_object(*tower);
+                added->instances.front()->set_offset(added->instances.front()->get_offset() + translation);
+                s_multiple_beds.set_instance_bed(added->instances.front()->id(), true, bed);
+                const size_t index = swap_tower_role(*tower) == SwapTowerRole::After ? first : after_last;
+                std::rotate(objects.begin() + index, objects.end() - 1, objects.end());
+            }
+            refresh();
+        });
 }
 
 std::vector<size_t> Plater::load_files(const std::vector<fs::path>& input_files, bool load_model, bool load_config, bool imperial_units /*= false*/) { return p->load_files(input_files, load_model, load_config, imperial_units); }

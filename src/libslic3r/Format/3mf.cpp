@@ -965,6 +965,10 @@ namespace Slic3r {
                 for (const Metadata& metadata : obj_metadata->second.metadata) {
                     if (metadata.key == "name")
                         model_object->name = metadata.value;
+                    else if (metadata.key == "psx_manual_swap_tower")
+                        model_object->manual_swap_tower = metadata.value;
+                    else if (metadata.key == "psx_manual_swap_schedule")
+                        model_object->manual_swap_schedule = metadata.value;
                     else
                         model_object->config.set_deserialize(metadata.key, metadata.value, config_substitutions);
                 }
@@ -3714,6 +3718,10 @@ namespace Slic3r {
             // stores object's name
             if (!obj->name.empty())                    
                 add_metadata(stream, 2, MetadataType::object, "name", obj->name);
+            if (!obj->manual_swap_tower.empty()) {
+                add_metadata(stream, 2, MetadataType::object, "psx_manual_swap_tower", obj->manual_swap_tower);
+                add_metadata(stream, 2, MetadataType::object, "psx_manual_swap_schedule", obj->manual_swap_schedule);
+            }
             // stores object's config data
             const ModelConfigObject &config = obj->config;
             for (const std::string& key : config.keys())

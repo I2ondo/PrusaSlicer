@@ -439,6 +439,8 @@ ModelObject& ModelObject::assign_copy(const ModelObject &rhs)
 
     this->name                        = rhs.name;
     this->input_file                  = rhs.input_file;
+    this->manual_swap_tower           = rhs.manual_swap_tower;
+    this->manual_swap_schedule        = rhs.manual_swap_schedule;
     // Copies the config's ID
     this->config                      = rhs.config;
     assert(this->config.id() == rhs.config.id());
@@ -476,6 +478,8 @@ ModelObject& ModelObject::assign_copy(ModelObject &&rhs)
 
     this->name                        = std::move(rhs.name);
     this->input_file                  = std::move(rhs.input_file);
+    this->manual_swap_tower           = std::move(rhs.manual_swap_tower);
+    this->manual_swap_schedule        = std::move(rhs.manual_swap_schedule);
     // Moves the config's ID
     this->config                      = std::move(rhs.config);
     assert(this->config.id() == rhs.config.id());

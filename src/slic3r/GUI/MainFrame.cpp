@@ -1735,6 +1735,19 @@ void MainFrame::init_menubar_as_editor()
 #endif // __APPLE__
     }
 
+    auto custom_scripts_menu = new wxMenu();
+    auto manual_swap_menu = new wxMenu();
+    using SwapAction = Plater::ManualSwapTowerAction;
+    auto append_swap_action = [&](const wxString &label, const wxString &help, SwapAction action) {
+        append_menu_item(manual_swap_menu, wxID_ANY, label, help,
+            [this, action](wxCommandEvent&) { m_plater->manage_manual_swap_towers(action); }, "", this,
+            [this, action]() { return m_plater && m_plater->can_manage_manual_swap_towers(action); }, this);
+    };
+    append_swap_action(_L("Generate Purge Towers"), _L("Add a before-swap and an after-swap cylinder"), SwapAction::Generate);
+    append_swap_action(_L("Update Purge Towers"), _L("Rebuild the tower layers and preserve their bed positions"), SwapAction::Update);
+    append_swap_action(_L("Clear Purge Towers"), _L("Remove the generated towers from the active plate"), SwapAction::Clear);
+    append_submenu(custom_scripts_menu, manual_swap_menu, wxID_ANY, _L("Manual Filament Swap"), "");
+
     // Help menu
     auto helpMenu = generate_help_menu();
 
@@ -1770,6 +1783,7 @@ void MainFrame::init_menubar_as_editor()
     if (viewMenu) m_menubar->Append(viewMenu, _L("&View"));
     // Add additional menus from C++
     m_menubar->Append(wxGetApp().get_config_menu(this), _L("&Configuration"));
+    m_menubar->Append(custom_scripts_menu, _L("Custom Scripts"));
     m_menubar->Append(helpMenu, _L("&Help"));
 
     SetMenuBar(m_menubar);

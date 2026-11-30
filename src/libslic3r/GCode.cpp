@@ -21,6 +21,7 @@
 ///|/ PrusaSlicer is released under the terms of the AGPLv3 or higher
 ///|/
 #include "Config.hpp"
+#include "ManualSwapTowers.hpp"
 #include "Geometry/Circle.hpp"
 #include "libslic3r.h"
 #include "libslic3r/GCode/ExtrusionProcessor.hpp"
@@ -579,7 +580,8 @@ GCodeGenerator::GCodeGenerator(const Print* print) :
     m_print(print)
     {}
 
-void GCodeGenerator::do_export(Print* print, const char* path, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb)
+void GCodeGenerator::do_export(Print* print, const char* path, GCodeProcessorResult* result,
+    ThumbnailsGeneratorCallback thumbnail_cb, ManualSwapTrace* manual_swap_trace)
 {
     CNumericLocalesSetter locales_setter;
 
@@ -622,6 +624,10 @@ void GCodeGenerator::do_export(Print* print, const char* path, GCodeProcessorRes
     if (! file.is_open())
         throw Slic3r::RuntimeError(std::string("G-code export to ") + path + " failed.\nCannot open the file for writing.\n");
 
+    ManualSwapTrace tower_validation;
+    const bool has_towers = std::any_of(print->model().objects.begin(), print->model().objects.end(),
+        [](const ModelObject *object) { return swap_tower_role(*object) != SwapTowerRole::None; });
+    m_manual_swap_trace = manual_swap_trace ? manual_swap_trace : has_towers ? &tower_validation : nullptr;
     try {
         this->_do_export(*print, file, thumbnail_cb);
         file.flush();
@@ -638,6 +644,10 @@ void GCodeGenerator::do_export(Print* print, const char* path, GCodeProcessorRes
         throw;
     }
     file.close();
+    if (has_towers)
+        for (const std::string &warning : m_manual_swap_trace->validate(print->model()))
+            print->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, warning);
+    m_manual_swap_trace = nullptr;
 
     if (! m_placeholder_parser_integration.failed_templates.empty()) {
         // G-code export proceeded, but some of the PlaceholderParser substitutions failed.
@@ -2597,6 +2607,8 @@ LayerResult GCodeGenerator::process_layer(
     if (extrusions.empty()) {
         return result;
     }
+    if (m_manual_swap_trace)
+        m_manual_swap_trace->begin_layer(layer.print_z);
 
     const auto optional_first_segment{GCode::ExtrusionOrder::get_first_point(extrusions)};
     if (!optional_first_segment) {
@@ -3569,6 +3581,7 @@ std::string GCodeGenerator::_extrude(
     Vec2d prev = GCodeFormatter::quantize(prev_exact);
     auto  it   = path.begin();
     auto  end  = path.end();
+    bool deposited = false;
     for (++ it; it != end; ++ it) {
         Vec2d p_exact = this->point_to_gcode(it->point);
         Vec2d p = GCodeFormatter::quantize(p_exact);
@@ -3595,6 +3608,7 @@ std::string GCodeGenerator::_extrude(
                 // Extrude line segment.
                 if (const double line_length = (p - prev).norm(); line_length > 0) {
                     double extrusion_amount{e_per_mm * line_length * it->e_fraction};
+                    deposited |= extrusion_amount > 0.;
                     if (it->height_fraction < 1.0 || std::prev(it)->height_fraction < 1.0) {
                         const Vec3d destination{to_3d(p, this->m_last_layer_z + (it->height_fraction - 1) * m_last_height)};
                         gcode += m_writer.extrude_to_xyz(destination, extrusion_amount);
@@ -3607,12 +3621,22 @@ std::string GCodeGenerator::_extrude(
                 assert(angle > 0);
                 const double line_length = angle * std::abs(radius);
                 const double dE          = e_per_mm * line_length;
+                deposited |= dE > 0.;
                 assert(dE > 0);
                 gcode += m_writer.extrude_to_xy_G2G3IJ(p, ij, it->ccw(), dE, comment);
             }
             prev = p;
             prev_exact = p_exact;
         }
+    }
+
+    if (m_manual_swap_trace && deposited && !m_writer.extrusion_axis().empty()) {
+        const bool auxiliary = description == "skirt"sv || description == "brim"sv;
+        const ModelObject *object = auxiliary || !m_current_instance.print_object ? nullptr :
+            m_current_instance.print_object->model_object();
+        m_manual_swap_trace->extrude(m_writer.extruder()->id(),
+            object ? swap_tower_role(*object) : SwapTowerRole::None,
+            object ? std::string_view(object->name) : description);
     }
 
     if (m_enable_cooling_markers) {
@@ -3936,6 +3960,8 @@ std::string GCodeGenerator::set_extruder(unsigned int extruder_id, double print_
         config.set_key_value("toolchange_z",      new ConfigOptionFloat(print_z));
         config.set_key_value("max_layer_z",       new ConfigOptionFloat(m_max_layer_z));
         toolchange_gcode_parsed = placeholder_parser_process("toolchange_gcode", toolchange_gcode, extruder_id, &config);
+        if (m_manual_swap_trace && m_writer.extruder() && is_manual_filament_swap(toolchange_gcode_parsed))
+            m_manual_swap_trace->swap(m_writer.extruder()->id(), extruder_id);
         gcode += toolchange_gcode_parsed;
         check_add_eol(gcode);
     }

@@ -55,6 +55,7 @@ namespace Slic3r {
 // Forward declarations.
 class GCodeGenerator;
 struct WipeTowerData;
+struct ManualSwapTrace;
 
 namespace { struct Item; }
 struct PrintInstance;
@@ -112,7 +113,8 @@ public:
 
     // throws std::runtime_exception on error,
     // throws CanceledException through print->throw_if_canceled().
-    void            do_export(Print* print, const char* path, GCodeProcessorResult* result = nullptr, ThumbnailsGeneratorCallback thumbnail_cb = nullptr);
+    void            do_export(Print* print, const char* path, GCodeProcessorResult* result = nullptr,
+        ThumbnailsGeneratorCallback thumbnail_cb = nullptr, ManualSwapTrace* manual_swap_trace = nullptr);
 
     // Exported for the helper classes (OozePrevention, Wipe) and for the Perl binding for unit tests.
     const Vec2d&    origin() const { return m_origin; }
@@ -409,6 +411,7 @@ private:
     OozePrevention                      m_ooze_prevention;
     GCode::Wipe                         m_wipe;
     GCode::LabelObjects                 m_label_objects;
+    ManualSwapTrace                    *m_manual_swap_trace{nullptr};
     AvoidCrossingPerimeters             m_avoid_crossing_perimeters;
     JPSPathFinder                       m_avoid_crossing_curled_overhangs;
     RetractWhenCrossingPerimeters       m_retract_when_crossing_perimeters;

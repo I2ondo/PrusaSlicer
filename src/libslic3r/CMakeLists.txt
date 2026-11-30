@@ -268,6 +268,8 @@ set(SLIC3R_SOURCES
     BlacklistedLibraryCheck.hpp
     CutUtils.cpp
     CutUtils.hpp
+    ManualSwapTowers.cpp
+    ManualSwapTowers.hpp
     Model.cpp
     Model.hpp
     ModelProcessing.cpp

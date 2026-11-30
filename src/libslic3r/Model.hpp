@@ -376,6 +376,9 @@ class ModelObject final : public ObjectBase
 public:
     std::string             name;
     std::string             input_file;    // XXX: consider fs::path
+    // PSX-owned project metadata, independent of the editable object name.
+    std::string             manual_swap_tower;
+    std::string             manual_swap_schedule;
     // Instances of this ModelObject. Each instance defines a shift on the print bed, rotation around the Z axis and a uniform scaling.
     // Instances are owned by this ModelObject.
     ModelInstancePtrs       instances;
@@ -675,7 +678,7 @@ private:
             m_bounding_box_approx, m_bounding_box_approx_valid, 
             m_bounding_box_exact, m_bounding_box_exact_valid, m_min_max_z_valid,
             m_raw_bounding_box, m_raw_bounding_box_valid, m_raw_mesh_bounding_box, m_raw_mesh_bounding_box_valid,
-            cut_connectors, cut_id);
+            cut_connectors, cut_id, manual_swap_tower, manual_swap_schedule);
 	}
 
     // Called by Print::validate() from the UI thread.
